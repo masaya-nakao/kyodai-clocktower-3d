@@ -12,7 +12,7 @@ body{margin:0;overflow:hidden;font-family:system-ui,sans-serif}canvas{display:bl
 #tlabel{font-variant-numeric:tabular-nums;width:44px;text-align:right;font-weight:600}
 #suninfo{color:#555;font-size:12px}
 #walkbtn{width:100%;margin-top:6px;padding:6px!important;font-size:13px!important;font-weight:600}
-#help{position:fixed;left:50%;top:12px;transform:translateX(-50%);background:rgba(0,0,0,.55);color:#fff;font-size:13px;padding:6px 12px;border-radius:6px;display:none;white-space:nowrap}
+#help{position:fixed;left:50%;top:40px;transform:translateX(-50%);background:rgba(0,0,0,.55);color:#fff;font-size:13px;padding:6px 12px;border-radius:6px;display:none;white-space:nowrap}
 #pause{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;flex-direction:column;gap:12px;color:#fff;font-size:16px}
 #pause button{font-size:15px;padding:8px 18px;border:none;border-radius:6px;cursor:pointer}
 #cross{position:fixed;left:50%;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;display:none;pointer-events:none}
@@ -347,7 +347,7 @@ function updateShadow(){
 
 // ---------- 人の視点（歩行モード） ----------
 const EYE = 1.6, RADIUS = 0.35, STEP = 0.55, WALK = 1.4, RUN = 4.5;
-let walking = false, feetY = 0, bob = 0, frame = 0;
+let walking = false, feetY = 0, bob = 0, frame = 0, noLock = false;
 const keys = {}, touch = {};
 const isTouch = matchMedia('(pointer: coarse)').matches;
 const plc = new PointerLockControls(camera, document.body);
@@ -367,22 +367,28 @@ function blocked(px, pz, dir, dist){
   return false;
 }
 const bird = { pos: new THREE.Vector3(), target: new THREE.Vector3() };
+// Pointer Lock が使えない環境ではドラッグで見回す方式に切り替える
+function useDragLook(){ noLock = true; $('pause').style.display = 'none';
+  $('help').textContent = 'ドラッグ：見回す ／ WASD・矢印：移動 ／ Shift：走る ／ Esc：鳥瞰に戻る'; $('help').style.display = 'block'; }
+function tryLock(){ try { const r = document.body.requestPointerLock(); if (r && r.catch) r.catch(useDragLook); } catch(e){ useDragLook(); } }
+document.addEventListener('pointerlockerror', useDragLook);
 function enterWalk(){
   if (!walkMeshes.length) return;
   bird.pos.copy(camera.position); bird.target.copy(controls.target);
   walking = true; controls.enabled = false;
   camera.near = 0.1; camera.fov = 60; camera.updateProjectionMatrix();
-  const sx = 2.0, sz = 90.0;                       // 正門前（時計台の南約60m）
+  const sx = 4.0, sz = 84.0;                       // 正門前（時計台の南約60m）
   feetY = groundAt(sx, sz, 60) ?? 0;
   camera.position.set(sx, feetY + EYE, sz);
   camera.lookAt(1.5, feetY + EYE + 4, 27);         // 時計台のほうを向く
   $('walkbtn').textContent = '🦅 鳥瞰に戻る';
   $('cross').style.display = 'block';
   if (isTouch) { $('pad').style.display = 'grid'; }
-  else { $('help').style.display = 'block'; plc.lock(); }
+  else { $('help').style.display = 'block'; tryLock(); }
 }
 function exitWalk(){
-  walking = false; if (plc.isLocked) plc.unlock();
+  walking = false; noLock = false; if (plc.isLocked) plc.unlock();
+  $('help').textContent = 'マウス：見回す ／ WASD・矢印：移動 ／ Shift：走る ／ Esc：一時停止';
   controls.enabled = true; camera.near = 0.3; camera.fov = 45; camera.updateProjectionMatrix();
   camera.position.copy(bird.pos); controls.target.copy(bird.target); controls.update();
   $('walkbtn').textContent = '🚶 人の視点で歩く';
@@ -390,11 +396,11 @@ function exitWalk(){
   $('pad').style.display = 'none';
 }
 $('walkbtn').addEventListener('click', () => walking ? exitWalk() : enterWalk());
-plc.addEventListener('unlock', () => { if (walking) { $('pause').style.display = 'flex'; $('help').style.display = 'none'; } });
+plc.addEventListener('unlock', () => { if (walking && !noLock) { $('pause').style.display = 'flex'; $('help').style.display = 'none'; } });
 plc.addEventListener('lock', () => { $('pause').style.display = 'none'; $('help').style.display = 'block'; });
-$('resume').addEventListener('click', e => { e.stopPropagation(); plc.lock(); });
+$('resume').addEventListener('click', e => { e.stopPropagation(); tryLock(); });
 $('tobird').addEventListener('click', e => { e.stopPropagation(); exitWalk(); });
-addEventListener('keydown', e => { keys[e.code] = true; if (walking && e.code.startsWith('Arrow')) e.preventDefault(); });
+addEventListener('keydown', e => { keys[e.code] = true; if (walking && noLock && e.code==='Escape') exitWalk(); if (walking && e.code.startsWith('Arrow')) e.preventDefault(); });
 addEventListener('keyup', e => { keys[e.code] = false; });
 // スマホ：ボタンで移動、ドラッグで見回す
 for (const b of document.querySelectorAll('#pad button')){
@@ -403,17 +409,17 @@ for (const b of document.querySelectorAll('#pad button')){
   for (const ev of ['pointerup','pointerleave','pointercancel']) b.addEventListener(ev, () => { if (k!=='run') touch[k] = false; });
 }
 const look = new THREE.Euler(0,0,0,'YXZ'); let dragging = null;
-renderer.domElement.addEventListener('pointerdown', e => { if (walking && isTouch) dragging = { x:e.clientX, y:e.clientY }; });
+renderer.domElement.addEventListener('pointerdown', e => { if (walking && (isTouch || noLock)) dragging = { x:e.clientX, y:e.clientY }; });
 addEventListener('pointerup', () => dragging = null);
 renderer.domElement.addEventListener('pointermove', e => {
-  if (!(walking && isTouch && dragging)) return;
+  if (!(walking && (isTouch || noLock) && dragging)) return;
   look.setFromQuaternion(camera.quaternion);
   look.y -= (e.clientX - dragging.x) * 0.005; look.x -= (e.clientY - dragging.y) * 0.005;
   look.x = THREE.MathUtils.clamp(look.x, -1.4, 1.4);
   camera.quaternion.setFromEuler(look); dragging = { x:e.clientX, y:e.clientY };
 });
 function walkStep(dt){
-  if (!isTouch && !plc.isLocked) return;
+  if (!isTouch && !noLock && !plc.isLocked) return;
   const run = keys.ShiftLeft || keys.ShiftRight || touch.run;
   const speed = run ? RUN : WALK;
   const f = ((keys.KeyW||keys.ArrowUp||touch.f)?1:0) - ((keys.KeyS||keys.ArrowDown||touch.b)?1:0);
