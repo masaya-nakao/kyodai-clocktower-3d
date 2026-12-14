@@ -1,47 +1,226 @@
 <!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8"><title>京大時計台</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-body{margin:0}canvas{display:block}
+body{margin:0;overflow:hidden}canvas{display:block}
 #credit{position:fixed;right:8px;bottom:6px;font:12px sans-serif;color:#333;background:rgba(255,255,255,.7);padding:2px 6px;border-radius:3px}
+#name{position:fixed;left:10px;top:10px;font:14px sans-serif;color:#222;background:rgba(255,255,255,.8);padding:4px 8px;border-radius:4px;display:none}
 </style>
 <script type="importmap">{"imports":{
  "three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
 </head><body>
+<div id="name"></div>
 <div id="credit">3D都市モデル（Project PLATEAU）京都市（2025年度） / © OpenStreetMap contributors</div>
 <script type="module">
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setSize(innerWidth, innerHeight);
-renderer.setPixelRatio(devicePixelRatio);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
 renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xbfd4e6);
-const camera = new THREE.PerspectiveCamera(45, innerWidth/innerHeight, 0.5, 2000);
-camera.position.set(-30, 25, 95);              // Blenderの(-30,-95,25)に相当
-const controls = new OrbitControls(camera, renderer.domElement);
-controls.target.set(1.5, 13, 26);              // 時計台のあたり
+scene.fog = new THREE.Fog(0xbfd4e6, 250, 700);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.35;
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x8a7f70, 1.2));
-const sun = new THREE.DirectionalLight(0xffffff, 2.5);
-sun.position.set(80, 120, 60); sun.castShadow = true;
-sun.shadow.mapSize.set(4096, 4096);
-Object.assign(sun.shadow.camera, { left:-120, right:120, top:120, bottom:-120 });
+const camera = new THREE.PerspectiveCamera(45, innerWidth/innerHeight, 0.3, 2000);
+camera.position.set(-30, 25, 95);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(1.5, 13, 26);
+controls.enableDamping = true;
+controls.maxPolarAngle = Math.PI*0.495;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8a7f70, 0.9));
+const sun = new THREE.DirectionalLight(0xfff4e5, 2.6);
+sun.position.set(70, 110, 80); sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096); sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
+Object.assign(sun.shadow.camera, { left:-130, right:130, top:130, bottom:-130, near:1, far:400 });
 scene.add(sun);
 
+// ---------- 共通GLSL ----------
+const LIB = `
+varying vec3 vWPos; varying vec3 vWN; varying vec3 vLPos;
+uniform vec3 uWall;
+float hash12(vec2 p){ vec3 p3=fract(vec3(p.xyx)*.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+float vnoise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+  float a=hash12(i),b=hash12(i+vec2(1,0)),c=hash12(i+vec2(0,1)),d=hash12(i+vec2(1,1));
+  return mix(mix(a,b,f.x),mix(c,d,f.x),f.y); }
+float fbm(vec2 p){ float s=0.,a=.5; for(int i=0;i<4;i++){ s+=a*vnoise(p); p*=2.03; a*=.5; } return s; }
+float gridLine(float x,float hw){ float d=abs(fract(x+.5)-.5); float fw=fwidth(x); return 1.-smoothstep(hw-fw*.75,hw+fw*.75,d); }
+float band(float x,float lo,float hi){ float f=fract(x); float fw=fwidth(x); return smoothstep(lo-fw,lo+fw,f)*(1.-smoothstep(hi-fw,hi+fw,f)); }
+vec2 fUV(vec3 p, vec3 n){ return vec2(abs(n.x)>abs(n.z) ? p.z : p.x, p.y); }
+vec3 pBump(vec3 sp, vec3 sn, vec2 dH, float fd){
+  vec3 sx=dFdx(sp), sy=dFdy(sp); vec3 R1=cross(sy,sn), R2=cross(sn,sx);
+  float det=dot(sx,R1)*fd; vec3 g=sign(det)*(dH.x*R1+dH.y*R2);
+  return normalize(abs(det)*sn-g); }
+`;
+const SHADERS = {
+// 時計台の外壁タイル：芋目地（縦横一直線）、1枚ごとの色むら、控えめなモザイク
+tile: `
+  vec2 uv=fUV(vWPos,vWN); float vert=step(abs(vWN.y),.6);
+  vec2 q=vec2(uv.x/.24, uv.y/.065);
+  float m=max(gridLine(q.x,.0125), gridLine(q.y,.046));
+  float h=hash12(floor(q));
+  vec3 base=diffuseColor.rgb*(.78+.42*h);
+  base*=vec3(1.0+.06*(hash12(floor(q)+7.)-.5), 1.0, 1.0-.05*(hash12(floor(q)+3.)-.5));
+  float mos=step(.92,hash12(floor(uv/vec2(.96,.26))));
+  base=mix(base, base*vec3(1.3,1.08,.92), mos*.55);
+  base*=.9+.2*vnoise(uv*.6);
+  vec3 mortar=vec3(.30,.27,.24);
+  float fade=clamp(max(fwidth(q.x),fwidth(q.y))*1.2-.25,0.,1.);
+  vec3 col=mix(mix(base,mortar,m), mix(diffuseColor.rgb,mortar,.14), fade);
+  diffuseColor.rgb=mix(diffuseColor.rgb*.85, col, vert);
+  patH=-m*.004*(1.-fade)*vert; patRough=.78;`,
+// 石・人造石：切石の目地とざらつき
+stone: `
+  vec2 uv=fUV(vWPos,vWN);
+  float j=max(gridLine(uv.x/.9,.004), gridLine(uv.y/.45,.008));
+  float fade=clamp(fwidth(uv.y/.45)*2.,0.,1.);
+  float n=fbm(uv*3.+vWPos.y*.37);
+  vec3 col=diffuseColor.rgb*(.88+.18*n);
+  col*=1.-.04*step(.97,hash12(floor(uv*vec2(1./.9,1./.45))));
+  diffuseColor.rgb=mix(col, col*.72, j*(1.-fade));
+  patH=-j*.003*(1.-fade); patRough=.62;`,
+// 周りの建物（仮想の外装）：窓・枠・中桟・床の帯・窓台・ブラインド・屋上
+facade: `
+  vec3 n=vWN; vec2 uv=fUV(vLPos,n);
+  float vert=1.-step(.5,abs(n.y));
+  float roof=step(.7,n.y);
+  float fx=uv.x/3.4, fy=uv.y/3.8, fl=floor(fy), gf=1.-step(.5,fl);
+  vec2 wid=vec2(floor(fx), fl) + floor(vWPos.xz*.01)*17.;
+  float wx=band(fx,.18,.82);
+  float wy=mix(band(fy,.30,.84), band(fy,.14,.86), gf);
+  float win=wx*wy*step(1.2,uv.y)*vert;
+  float inner=band(fx,.198,.802)*mix(band(fy,.318,.822),band(fy,.158,.842),gf);
+  float fr=win*(1.-inner);
+  float mul=win*gridLine(fx+.5,.005);
+  float tra=win*gridLine(fy-.72,.006)*(1.-gf);
+  float slab=band(fy,0.,.075)*vert*step(1.,fl);
+  float sill=wx*band(fy,.265,.30)*(1.-gf)*vert;
+  vec3 wall=uWall*(.9+.14*fbm(uv*.7+wid*.01));
+  wall=mix(wall, wall*.84, max(gridLine(uv.x/1.7,.005),gridLine(uv.y/1.9,.008))*.45);
+  wall=mix(wall, wall*.7, (1.-step(.8,uv.y))*vert);
+  vec3 col=mix(wall, uWall*1.06+.03, slab);
+  col=mix(col, vec3(.72,.71,.69), sill);
+  float r=hash12(wid);
+  float ff=fract(fy);
+  vec3 glass=mix(vec3(.025,.04,.055), vec3(.16,.22,.28), smoothstep(.30,.86,ff));
+  glass=mix(glass, vec3(.58,.53,.45), step(.74,r)*smoothstep(.0,.02,ff-mix(.55,.40,hash12(wid+5.)))*.85);
+  glass=mix(glass, vec3(.85,.78,.6)*.6, step(.95,r)*.6);
+  col=mix(col, glass, win);
+  col=mix(col, vec3(.82,.82,.80), clamp(fr+mul+tra,0.,1.));
+  vec3 rc=vec3(.30,.30,.29)*(.85+.3*fbm(vLPos.xz*.5));
+  rc=mix(rc, rc*.78, max(gridLine(vLPos.x/2.,.012),gridLine(vLPos.z/2.,.012)));
+  col=mix(col, rc, roof);
+  diffuseColor.rgb=col;
+  float gl=win*(1.-clamp(fr+mul+tra,0.,1.));
+  patRough=mix(mix(.85,.9,roof), .06, gl); patMetal=gl*.35;
+  patH=(slab*.03+sill*.05-win*.08)*vert;`,
+asphalt: `
+  vec2 p=vWPos.xz; float n=fbm(p*3.);
+  vec3 col=vec3(.075,.075,.08)*(.75+.5*n);
+  col+=vec3(.12)*step(.985,hash12(floor(p*40.)));
+  diffuseColor.rgb=col; patRough=.92; patH=n*.002;`,
+paving: `
+  vec2 p=vWPos.xz; vec2 q=p/vec2(.2,.1); q.x+=.5*mod(floor(q.y),2.);
+  float j=max(gridLine(q.x,.04),gridLine(q.y,.08));
+  float fade=clamp(fwidth(q.x)*1.5-.2,0.,1.);
+  vec3 col=diffuseColor.rgb*(.82+.3*hash12(floor(q)))*(.9+.15*fbm(p*.5));
+  diffuseColor.rgb=mix(mix(col,col*.6,j),diffuseColor.rgb*.9,fade); patRough=.85; patH=-j*.004*(1.-fade);`,
+ground: `
+  vec2 p=vWPos.xz; float vert=step(abs(vWN.y),.5);
+  float n=fbm(p*1.5);
+  vec3 col=diffuseColor.rgb*(.8+.35*n);
+  col=mix(col, col*1.15, step(.9,hash12(floor(p*25.))));
+  col=mix(col, vec3(.25,.2,.15), vert);
+  diffuseColor.rgb=col; patRough=.95; patH=n*.01;`,
+grass: `
+  vec2 p=vWPos.xz;
+  float n=fbm(p*.8), n2=fbm(p*6.);
+  vec3 col=mix(vec3(.06,.13,.035), vec3(.13,.22,.06), n);
+  col*=.85+.3*n2;
+  col*=1.+.06*step(.5,fract(p.x/1.6));
+  diffuseColor.rgb=col; patRough=.95; patH=n2*.01;`,
+leaf: `
+  vec2 p=vWPos.xz+vWPos.y*.7; float n=fbm(p*.6), n2=fbm(p*3.5);
+  vec3 col=mix(vec3(.025,.06,.02), vec3(.08,.16,.04), n);
+  col*=.7+.5*n2; diffuseColor.rgb=col; patRough=.8; patH=n2*.15;`,
+trunk: `
+  vec2 p=vec2(atan(vWPos.z,vWPos.x)*3., vWPos.y*2.); float n=fbm(p*vec2(1.,3.));
+  diffuseColor.rgb*= .7+.5*n; patRough=.95; patH=n*.03;`
+};
+function patch(mat, kind, wall){
+  const u = { uWall: { value: new THREE.Color(wall || 0xffffff) } };
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uWall = u.uWall;
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos; varying vec3 vWN; varying vec3 vLPos;')
+      .replace('#include <fog_vertex>', '#include <fog_vertex>\n vWPos=(modelMatrix*vec4(transformed,1.)).xyz; vLPos=transformed; vWN=normalize(mat3(modelMatrix)*objectNormal);');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\n'+LIB)
+      .replace('#include <color_fragment>', '#include <color_fragment>\n float patH=0.; float patRough=-1.; float patMetal=-1.;\n'+SHADERS[kind])
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n if(patRough>=0.) roughnessFactor=patRough;')
+      .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\n if(patMetal>=0.) metalnessFactor=patMetal;')
+      .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n normal=pBump(-vViewPosition, normal, vec2(dFdx(patH),dFdy(patH)), faceDirection);');
+  };
+  mat.customProgramCacheKey = () => 'pat_'+kind;
+  mat.needsUpdate = true;
+  return u;
+}
+const KIND = { M_CT_Tile:'tile', M_CT_Stone:'stone', M_Road:'asphalt', M_Footway:'paving',
+               M_Ground:'ground', M_Grass:'grass', M_Leaf:'leaf', M_Trunk:'trunk' };
+const WALL = { '京都大学附属図書館':0x7a4a3c, '法経済学部東館':0xc9bfae, '法経済学部東館.02':0xc9bfae,
+               '法経済学部北館':0xd2c9b8, '工学部総合校舎':0xd8d4cc, '総合研究8号館':0xcfc6b6, '総合研究13号館':0xcfc6b6,
+               '国際科学イノべーション棟':0xdedcd6, '保険診療所':0xd6cfc2 };
+const PALETTE = [0xd9d2c5, 0xcfc8bb, 0xe2ddd3, 0xc9c3b8, 0xd4cbbb];
+function strHash(s){ let h=0; for (const c of s) h=(h*31+c.codePointAt(0))>>>0; return h; }
+
+const nameBox = document.getElementById('name');
+const pickables = [];
 const draco = new DRACOLoader().setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/draco/');
 new GLTFLoader().setDRACOLoader(draco).load('kyodai_clocktower.glb?v=2', gltf => {
-  gltf.scene.traverse(o => { if (o.isMesh) { o.castShadow = o.receiveShadow = true; } });
+  const done = new Set();
+  gltf.scene.traverse(o => {
+    if (!o.isMesh) return;
+    o.castShadow = o.receiveShadow = true;
+    const m = o.material, label = o.name || (o.parent && o.parent.name) || '';
+    if (m.name === 'M_Facade_Virtual') {
+      const mm = m.clone();
+      patch(mm, 'facade', WALL[label] ?? PALETTE[strHash(label)%PALETTE.length]);
+      o.material = mm; pickables.push(o);
+    } else if (KIND[m.name] && !done.has(m)) {
+      patch(m, KIND[m.name]); done.add(m);
+    }
+    if (m.name === 'M_CT_Glass') { m.roughness = 0.05; m.metalness = 0.5; }
+    if (label.startsWith('時計台')) pickables.push(o);
+  });
   scene.add(gltf.scene);
 });
 
+// 建物名の表示（マウスを重ねる）
+const ray = new THREE.Raycaster(), mouse = new THREE.Vector2();
+addEventListener('pointermove', e => {
+  mouse.set(e.clientX/innerWidth*2-1, -(e.clientY/innerHeight)*2+1);
+  ray.setFromCamera(mouse, camera);
+  const hit = ray.intersectObjects(pickables, false)[0];
+  let n = hit ? (hit.object.name || hit.object.parent.name) : '';
+  n = n.replace(/_\d+$/, '').replace(/\.\d+$/, '');
+  if (n.startsWith('時計台')) n = '百周年時計台記念館';
+  if (n && !n.startsWith('PLATEAU_bldg')) { nameBox.textContent = n; nameBox.style.display = 'block'; }
+  else nameBox.style.display = 'none';
+});
 addEventListener('resize', () => {
   camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
