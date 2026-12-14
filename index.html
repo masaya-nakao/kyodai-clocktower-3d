@@ -37,7 +37,7 @@ Object.assign(sun.shadow.camera, { left:-120, right:120, top:120, bottom:-120 })
 scene.add(sun);
 
 const draco = new DRACOLoader().setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/draco/');
-new GLTFLoader().setDRACOLoader(draco).load('kyodai_clocktower.glb', gltf => {
+new GLTFLoader().setDRACOLoader(draco).load('kyodai_clocktower.glb?v=2', gltf => {
   gltf.scene.traverse(o => { if (o.isMesh) { o.castShadow = o.receiveShadow = true; } });
   scene.add(gltf.scene);
 });
