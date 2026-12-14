@@ -11,6 +11,15 @@ body{margin:0;overflow:hidden;font-family:system-ui,sans-serif}canvas{display:bl
 #panel button{font-size:12px;padding:3px 8px;border:1px solid #bbb;border-radius:4px;background:#fff;cursor:pointer}
 #tlabel{font-variant-numeric:tabular-nums;width:44px;text-align:right;font-weight:600}
 #suninfo{color:#555;font-size:12px}
+#walkbtn{width:100%;margin-top:6px;padding:6px!important;font-size:13px!important;font-weight:600}
+#help{position:fixed;left:50%;top:12px;transform:translateX(-50%);background:rgba(0,0,0,.55);color:#fff;font-size:13px;padding:6px 12px;border-radius:6px;display:none;white-space:nowrap}
+#pause{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;flex-direction:column;gap:12px;color:#fff;font-size:16px}
+#pause button{font-size:15px;padding:8px 18px;border:none;border-radius:6px;cursor:pointer}
+#cross{position:fixed;left:50%;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;display:none;pointer-events:none}
+#cross:before,#cross:after{content:"";position:absolute;background:rgba(255,255,255,.85);box-shadow:0 0 2px #000}
+#cross:before{left:6px;top:0;width:2px;height:14px}#cross:after{top:6px;left:0;height:2px;width:14px}
+#pad{position:fixed;right:16px;bottom:16px;display:none;grid-template-columns:repeat(3,54px);grid-template-rows:repeat(3,54px);gap:4px}
+#pad button{font-size:22px;border:none;border-radius:10px;background:rgba(255,255,255,.75);touch-action:none}
 </style>
 <script type="importmap">{"imports":{
  "three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
@@ -22,11 +31,17 @@ body{margin:0;overflow:hidden;font-family:system-ui,sans-serif}canvas{display:bl
   <div class="row">時刻 <input type="range" id="time" min="0" max="24" step="0.05"> <span id="tlabel"></span></div>
   <div class="row"><button id="play">▶ 1日を再生</button> <label><input type="checkbox" id="ao" checked> 陰影(AO)</label> <label><input type="checkbox" id="bloom" checked> にじみ</label></div>
   <div id="suninfo"></div>
+  <button id="walkbtn">🚶 人の視点で歩く</button>
 </div>
+<div id="help">マウス：見回す ／ WASD・矢印：移動 ／ Shift：走る ／ Esc：一時停止</div>
+<div id="cross"></div>
+<div id="pause"><div>一時停止中</div><button id="resume">クリックして歩くのを再開</button><button id="tobird">鳥瞰に戻る</button></div>
+<div id="pad"><span></span><button data-k="f">▲</button><span></span><button data-k="l">◀</button><button data-k="run">走</button><button data-k="r">▶</button><span></span><button data-k="b">▼</button><span></span></div>
 <div id="credit">3D都市モデル（Project PLATEAU）京都市（2025年度） / © OpenStreetMap contributors</div>
 <script type="module">
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { Sky } from 'three/addons/objects/Sky.js';
@@ -251,7 +266,7 @@ const PALETTE = [0xd9d2c5, 0xcfc8bb, 0xe2ddd3, 0xc9c3b8, 0xd4cbbb];
 function strHash(s){ let h=0; for (const c of s) h=(h*31+c.codePointAt(0))>>>0; return h; }
 
 const nameBox = document.getElementById('name');
-const pickables = [];
+const pickables = [], walkMeshes = [], colliders = [];
 let clockFaceMat = null, glassMat = null;
 const draco = new DRACOLoader().setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/draco/');
 new GLTFLoader().setDRACOLoader(draco).load('kyodai_clocktower.glb?v=2', gltf => {
@@ -268,6 +283,8 @@ new GLTFLoader().setDRACOLoader(draco).load('kyodai_clocktower.glb?v=2', gltf =>
     if (m.name === 'M_CT_Glass') { m.roughness = 0.04; m.metalness = 0.6; glassMat = m; }
     if (m.name === 'M_CT_ClockFace') clockFaceMat = m;
     if (label.startsWith('時計台')) pickables.push(o);
+    if (m.name !== 'M_Leaf') walkMeshes.push(o);
+    if (m.name === 'M_Facade_Virtual' || label.startsWith('時計台') || m.name === 'M_Trunk') colliders.push(o);
   });
   scene.add(gltf.scene);
   applyTime();
@@ -318,27 +335,126 @@ setNow();
 
 // ---------- 影：見ている範囲に合わせて細かく ----------
 function updateShadow(){
+  const focus = walking ? camera.position : controls.target;
   const dist = camera.position.distanceTo(controls.target);
-  const half = THREE.MathUtils.clamp(dist*0.9, 25, 140);
+  const half = walking ? 35 : THREE.MathUtils.clamp(dist*0.9, 25, 140);
   const dir = su.sunPosition.value;
-  sun.target.position.copy(controls.target);
-  sun.position.copy(controls.target).addScaledVector(dir, 300);
+  sun.target.position.copy(focus);
+  sun.position.copy(focus).addScaledVector(dir, 300);
   const c = sun.shadow.camera;
   if (c.right !== half){ c.left=-half; c.right=half; c.top=half; c.bottom=-half; c.near=50; c.far=600; c.updateProjectionMatrix(); }
 }
 
-// 建物名の表示
+// ---------- 人の視点（歩行モード） ----------
+const EYE = 1.6, RADIUS = 0.35, STEP = 0.55, WALK = 1.4, RUN = 4.5;
+let walking = false, feetY = 0, bob = 0, frame = 0;
+const keys = {}, touch = {};
+const isTouch = matchMedia('(pointer: coarse)').matches;
+const plc = new PointerLockControls(camera, document.body);
+const downRay = new THREE.Raycaster(); downRay.far = 80;
+const sideRay = new THREE.Raycaster();
+const DOWN = new THREE.Vector3(0,-1,0), tmp = new THREE.Vector3();
+function groundAt(x, z, fromY){
+  downRay.set(tmp.set(x, fromY, z), DOWN);
+  const h = downRay.intersectObjects(walkMeshes, false)[0];
+  return h ? h.point.y : null;
+}
+function blocked(px, pz, dir, dist){
+  for (const hh of [0.4, 1.0, 1.7]){
+    sideRay.set(new THREE.Vector3(px, feetY+hh, pz), dir); sideRay.far = dist + RADIUS;
+    if (sideRay.intersectObjects(colliders, false).length) return true;
+  }
+  return false;
+}
+const bird = { pos: new THREE.Vector3(), target: new THREE.Vector3() };
+function enterWalk(){
+  if (!walkMeshes.length) return;
+  bird.pos.copy(camera.position); bird.target.copy(controls.target);
+  walking = true; controls.enabled = false;
+  camera.near = 0.1; camera.fov = 60; camera.updateProjectionMatrix();
+  const sx = 2.0, sz = 90.0;                       // 正門前（時計台の南約60m）
+  feetY = groundAt(sx, sz, 60) ?? 0;
+  camera.position.set(sx, feetY + EYE, sz);
+  camera.lookAt(1.5, feetY + EYE + 4, 27);         // 時計台のほうを向く
+  $('walkbtn').textContent = '🦅 鳥瞰に戻る';
+  $('cross').style.display = 'block';
+  if (isTouch) { $('pad').style.display = 'grid'; }
+  else { $('help').style.display = 'block'; plc.lock(); }
+}
+function exitWalk(){
+  walking = false; if (plc.isLocked) plc.unlock();
+  controls.enabled = true; camera.near = 0.3; camera.fov = 45; camera.updateProjectionMatrix();
+  camera.position.copy(bird.pos); controls.target.copy(bird.target); controls.update();
+  $('walkbtn').textContent = '🚶 人の視点で歩く';
+  for (const id of ['cross','help','pause']) $(id).style.display = 'none';
+  $('pad').style.display = 'none';
+}
+$('walkbtn').addEventListener('click', () => walking ? exitWalk() : enterWalk());
+plc.addEventListener('unlock', () => { if (walking) { $('pause').style.display = 'flex'; $('help').style.display = 'none'; } });
+plc.addEventListener('lock', () => { $('pause').style.display = 'none'; $('help').style.display = 'block'; });
+$('resume').addEventListener('click', e => { e.stopPropagation(); plc.lock(); });
+$('tobird').addEventListener('click', e => { e.stopPropagation(); exitWalk(); });
+addEventListener('keydown', e => { keys[e.code] = true; if (walking && e.code.startsWith('Arrow')) e.preventDefault(); });
+addEventListener('keyup', e => { keys[e.code] = false; });
+// スマホ：ボタンで移動、ドラッグで見回す
+for (const b of document.querySelectorAll('#pad button')){
+  const k = b.dataset.k;
+  b.addEventListener('pointerdown', e => { e.preventDefault(); touch[k] = k==='run' ? !touch[k] : true; if (k==='run') b.style.background = touch.run ? '#ffd27a' : ''; });
+  for (const ev of ['pointerup','pointerleave','pointercancel']) b.addEventListener(ev, () => { if (k!=='run') touch[k] = false; });
+}
+const look = new THREE.Euler(0,0,0,'YXZ'); let dragging = null;
+renderer.domElement.addEventListener('pointerdown', e => { if (walking && isTouch) dragging = { x:e.clientX, y:e.clientY }; });
+addEventListener('pointerup', () => dragging = null);
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!(walking && isTouch && dragging)) return;
+  look.setFromQuaternion(camera.quaternion);
+  look.y -= (e.clientX - dragging.x) * 0.005; look.x -= (e.clientY - dragging.y) * 0.005;
+  look.x = THREE.MathUtils.clamp(look.x, -1.4, 1.4);
+  camera.quaternion.setFromEuler(look); dragging = { x:e.clientX, y:e.clientY };
+});
+function walkStep(dt){
+  if (!isTouch && !plc.isLocked) return;
+  const run = keys.ShiftLeft || keys.ShiftRight || touch.run;
+  const speed = run ? RUN : WALK;
+  const f = ((keys.KeyW||keys.ArrowUp||touch.f)?1:0) - ((keys.KeyS||keys.ArrowDown||touch.b)?1:0);
+  const r = ((keys.KeyD||keys.ArrowRight||touch.r)?1:0) - ((keys.KeyA||keys.ArrowLeft||touch.l)?1:0);
+  const fwd = new THREE.Vector3(); camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
+  const right = new THREE.Vector3().crossVectors(fwd, camera.up).normalize();
+  const mv = fwd.multiplyScalar(f).add(right.multiplyScalar(r));
+  const p = camera.position;
+  if (mv.lengthSq() > 0){
+    mv.normalize().multiplyScalar(speed * dt);
+    for (const ax of ['x','z']){               // 軸ごとに判定して壁沿いに滑らせる
+      const dd = mv[ax]; if (!dd) continue;
+      const dir = new THREE.Vector3(ax==='x'?Math.sign(dd):0, 0, ax==='z'?Math.sign(dd):0);
+      if (blocked(p.x, p.z, dir, Math.abs(dd))) continue;
+      const nx = p.x + (ax==='x'?dd:0), nz = p.z + (ax==='z'?dd:0);
+      if (Math.hypot(nx, nz) > 98) continue;     // 半径100mの範囲内
+      const g = groundAt(nx, nz, feetY + STEP);
+      if (g === null || g - feetY > STEP) continue;
+      p.x = nx; p.z = nz;
+    }
+    bob += dt * (run ? 11 : 7);
+  }
+  const g = groundAt(p.x, p.z, feetY + STEP);
+  if (g !== null) feetY += (g - feetY) * Math.min(1, dt * 10);   // 坂・段差をなめらかに
+  p.y = feetY + EYE + (mv.lengthSq() > 0 ? Math.sin(bob) * (run ? 0.05 : 0.025) : 0);
+}
+
+// 建物名の表示（鳥瞰：マウス位置 / 歩行：画面中央）
 const ray = new THREE.Raycaster(), mouse = new THREE.Vector2();
-addEventListener('pointermove', e => {
-  if (e.target !== renderer.domElement) return;
-  mouse.set(e.clientX/innerWidth*2-1, -(e.clientY/innerHeight)*2+1);
-  ray.setFromCamera(mouse, camera);
+function showName(ndcX, ndcY, maxDist){
+  mouse.set(ndcX, ndcY); ray.setFromCamera(mouse, camera); ray.far = maxDist;
   const hit = ray.intersectObjects(pickables, false)[0];
   let n = hit ? (hit.object.name || hit.object.parent.name) : '';
   n = n.replace(/_\d+$/, '').replace(/\.\d+$/, '');
   if (n.startsWith('時計台')) n = '百周年時計台記念館';
   if (n && !n.startsWith('PLATEAU_bldg')) { nameBox.textContent = n; nameBox.style.display = 'block'; }
   else nameBox.style.display = 'none';
+}
+addEventListener('pointermove', e => {
+  if (walking || e.target !== renderer.domElement) return;
+  showName(e.clientX/innerWidth*2-1, -(e.clientY/innerHeight)*2+1, Infinity);
 });
 addEventListener('resize', () => {
   camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
@@ -346,8 +462,10 @@ addEventListener('resize', () => {
 });
 let last = performance.now();
 renderer.setAnimationLoop(() => {
-  const now = performance.now(), dt = (now-last)/1000; last = now;
+  const now = performance.now(), dt = Math.min(0.05, (now-last)/1000); last = now;
   if (playing){ let t = parseFloat($('time').value) + dt*1.2; if (t >= 24) t -= 24; $('time').value = t; applyTime(); }
-  controls.update(); updateShadow(); composer.render();
+  if (walking){ walkStep(dt); if ((++frame % 8) === 0) showName(0, 0, 80); }
+  else controls.update();
+  updateShadow(); composer.render();
 });
 </script></body></html>
